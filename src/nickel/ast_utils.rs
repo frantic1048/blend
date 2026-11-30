@@ -395,6 +395,15 @@ pub fn locate_from_config(
         &mut non_rewritable,
     );
 
+    // Never update only the literal side of a merge whose other contributor
+    // at the same (or overlapping) path is computed.
+    rewritable.retain(|span| {
+        !non_rewritable.iter().any(|field| {
+            span.path.segments().starts_with(field.path.segments())
+                || field.path.segments().starts_with(span.path.segments())
+        })
+    });
+
     if non_rewritable.is_empty() && !rewritable.is_empty() {
         Ok(RewriteResult::Rewritable {
             leaf_spans: rewritable,
@@ -743,26 +752,42 @@ pub fn surgical_rewrite(
     let mut applied: Vec<KeyPath> = Vec::new();
     let mut unapplied: Vec<KeyPath> = Vec::new();
 
+    // A merge may contribute multiple spans for one path. Plan the whole
+    // path before scheduling anything, so one unsafe array cannot leave the
+    // other contributors half-updated (and create a Nickel merge conflict).
+    let mut visited = Vec::new();
     for leaf in leaf_spans {
+        if visited.contains(&leaf.path) {
+            continue;
+        }
+        visited.push(leaf.path.clone());
         let current_val = json_get_segments(current_json, leaf.path.segments());
         let deployed_val = json_get_segments(deployed_json, leaf.path.segments());
         match (current_val, deployed_val) {
-            (Some(cur), Some(dep)) => {
-                if cur != dep {
-                    let new_value = json_to_nickel(dep, base_indent + 1);
-                    edits.push((leaf.value_start, leaf.value_end, new_value));
+            (Some(cur), Some(dep)) if cur != dep => {
+                let planned = leaf_spans
+                    .iter()
+                    .filter(|span| span.path == leaf.path)
+                    .map(|span| {
+                        let text = super::array_rewrite::replacement(
+                            &source[span.value_start..span.value_end],
+                            Some(cur),
+                            dep,
+                            base_indent + 1,
+                        )?;
+                        Some((span.value_start, span.value_end, text))
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if let Some(planned) = planned {
+                    edits.extend(planned);
                     push_unique(&mut applied, &leaf.path);
+                } else {
+                    push_unique(&mut unapplied, &leaf.path);
                 }
             }
-            // The leaf exists in the source but cannot be resolved in one of
-            // the JSON views: a modify-only rewrite cannot handle it (it is a
-            // structural add/remove, or the path resolution is broken).
-            // Report it instead of silently skipping.
+            (Some(_), Some(_)) => {}
             _ => push_unique(&mut unapplied, &leaf.path),
         }
-        // Additions (key in deployed but not current) are harder with shadow walk
-        // since we'd need to insert inside potentially conditional structures.
-        // For now, additions are only supported for fully-rewritable from_config blocks.
     }
 
     edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
@@ -818,6 +843,7 @@ pub fn surgical_rewrite_with_structure(
     leaf_spans: &[LeafSpan],
     edits: &[FieldEdit],
     base_indent: usize,
+    current_json: Option<&serde_json::Value>,
 ) -> Result<RewriteOutcome> {
     // Build path -> new value lookup for Modify edits (the user can only pull
     // one decision per key path, so this side is genuinely 1:1).
@@ -839,15 +865,33 @@ pub fn surgical_rewrite_with_structure(
     // A `&` merge can produce multiple spans for the same key path (one per
     // operand). Nickel requires the merged leaves agree, so rewriting only one
     // would cause the next evaluation to fail with a merge conflict.
+    let mut visited = Vec::new();
     for leaf in leaf_spans {
+        if visited.contains(&leaf.path) {
+            continue;
+        }
+        visited.push(leaf.path.clone());
         if let Some(new_value) = modify_lookup.get(&leaf.path) {
-            let new_text = json_to_nickel(new_value, base_indent + 1);
-            ops.push((
-                leaf.value_start,
-                leaf.value_end - leaf.value_start,
-                new_text,
-            ));
-            push_unique(&mut applied, &leaf.path);
+            let planned = leaf_spans
+                .iter()
+                .filter(|span| span.path == leaf.path)
+                .map(|span| {
+                    let text = super::array_rewrite::replacement(
+                        &source[span.value_start..span.value_end],
+                        current_json
+                            .and_then(|current| json_get_segments(current, span.path.segments())),
+                        new_value,
+                        base_indent + 1,
+                    )?;
+                    Some((span.value_start, span.value_end - span.value_start, text))
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(planned) = planned {
+                ops.extend(planned);
+                push_unique(&mut applied, &leaf.path);
+            } else {
+                push_unique(&mut unapplied, &leaf.path);
+            }
         }
     }
 
@@ -1775,7 +1819,8 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
         ];
 
         let outcome =
-            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3).unwrap();
+            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3, None)
+                .unwrap();
         assert!(outcome.new_source.contains("\"new_value\""));
         assert_eq!(outcome.applied, vec![kp("key")]);
         assert_eq!(outcome.unapplied, vec![kp("missing")]);
@@ -1862,9 +1907,10 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
             },
         ];
 
-        let result = surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3)
-            .unwrap()
-            .new_source;
+        let result =
+            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3, None)
+                .unwrap()
+                .new_source;
         assert!(result.contains("\"new_value\""));
         assert!(result.contains("20"));
         assert!(!result.contains("\"old_value\""));
@@ -1898,9 +1944,10 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
             value: json!(2),
         }];
 
-        let result = surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3)
-            .unwrap()
-            .new_source;
+        let result =
+            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3, None)
+                .unwrap()
+                .new_source;
         assert!(result.contains("a = 1"));
         assert!(result.contains("b = 2,"));
     }
@@ -1934,9 +1981,10 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
             value: json!("Mono"),
         }];
 
-        let result = surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3)
-            .unwrap()
-            .new_source;
+        let result =
+            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3, None)
+                .unwrap()
+                .new_source;
         assert!(result.contains("size = 12"));
         assert!(result.contains("family = \"Mono\""));
     }
@@ -1965,9 +2013,10 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
 
         let edits = vec![FieldEdit::Delete { path: kp("b") }];
 
-        let result = surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3)
-            .unwrap()
-            .new_source;
+        let result =
+            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3, None)
+                .unwrap()
+                .new_source;
         assert!(result.contains("a = 1"));
         assert!(!result.contains("b = 2"));
     }
@@ -2000,9 +2049,10 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
             path: kp("section.remove"),
         }];
 
-        let result = surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3)
-            .unwrap()
-            .new_source;
+        let result =
+            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3, None)
+                .unwrap()
+                .new_source;
         assert!(result.contains("keep = \"yes\""));
         assert!(!result.contains("remove = \"no\""));
     }
@@ -2042,9 +2092,10 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
             },
         ];
 
-        let result = surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3)
-            .unwrap()
-            .new_source;
+        let result =
+            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3, None)
+                .unwrap()
+                .new_source;
         assert!(result.contains("a = 100"));
         assert!(!result.contains("b = 2"));
         assert!(result.contains("c = \"new\""));
@@ -2077,9 +2128,10 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
             value: json!("hello"),
         }];
 
-        let result = surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3)
-            .unwrap()
-            .new_source;
+        let result =
+            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3, None)
+                .unwrap()
+                .new_source;
 
         // The inserted field should use the same indentation as existing fields
         let lines: Vec<&str> = result.lines().collect();
@@ -2122,9 +2174,10 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
             value: json!(2),
         }];
 
-        let result = surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3)
-            .unwrap()
-            .new_source;
+        let result =
+            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3, None)
+                .unwrap()
+                .new_source;
         // Should have added a comma to "a = 1" and then inserted "b = 2,"
         assert!(result.contains("a = 1,") || result.contains("a = 1\n"));
         assert!(result.contains("b = 2,"));
@@ -2165,9 +2218,10 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
             value: json!({"symbol": "\u{e724} "}),
         }];
 
-        let result = surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3)
-            .unwrap()
-            .new_source;
+        let result =
+            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3, None)
+                .unwrap()
+                .new_source;
         // Original entries should still be present
         assert!(result.contains("command_timeout = 10000"));
         assert!(result.contains("bun ="));
@@ -2209,7 +2263,8 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
         }];
 
         let outcome =
-            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3).unwrap();
+            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3, None)
+                .unwrap();
         let result = &outcome.new_source;
         // Should be inserted as a quoted dotted key at root level
         assert!(
@@ -2263,7 +2318,8 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
         }];
 
         let outcome =
-            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3).unwrap();
+            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3, None)
+                .unwrap();
         assert_eq!(outcome.new_source, source, "source must be unchanged");
         assert!(outcome.applied.is_empty());
         assert_eq!(outcome.unapplied, vec![path]);
@@ -2297,9 +2353,10 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
             path: kp("remove_me"),
         }];
 
-        let result = surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3)
-            .unwrap()
-            .new_source;
+        let result =
+            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3, None)
+                .unwrap()
+                .new_source;
         assert!(result.contains("first = 1"));
         assert!(result.contains("last = 3"));
         assert!(!result.contains("remove_me"));
@@ -2339,9 +2396,10 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
             value: json!("hello"),
         }];
 
-        let result = surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3)
-            .unwrap()
-            .new_source;
+        let result =
+            surgical_rewrite_with_structure(source, &structure, leaf_spans, &edits, 3, None)
+                .unwrap()
+                .new_source;
         assert!(result.contains("new_key = \"hello\""));
         // The closing brace should NOT be on the same line as the inserted field
         assert!(
@@ -2465,5 +2523,105 @@ let metadata = { os = "darwin", arch = "aarch64", hostname = "test", user = "tes
             "Should find 'terminal.shell' on linux, got: {:?}",
             names
         );
+    }
+
+    #[test]
+    fn array_rewrite_active_branch_preserves_inactive_branch() {
+        use serde_json::json;
+        let source = r#"let metadata = import "../metadata.ncl" in {
+          blend = { files = [{ from_config = {
+            items = if metadata.os == "darwin" then [
+              # active
+              "old",
+            ] else ["inactive"],
+          } }] }
+        }"#;
+        let rewrite = locate_from_config(source, 0, &test_metadata("darwin")).unwrap();
+        let result = surgical_rewrite(
+            source,
+            rewrite.rewritable_spans(),
+            &json!({"items":["old"]}),
+            &json!({"items":["new"]}),
+            0,
+        )
+        .unwrap();
+        assert_eq!(result.new_source, source.replace("\"old\"", "\"new\""));
+        assert_eq!(result.applied, vec![kp("items")]);
+    }
+
+    #[test]
+    fn array_rewrite_merge_contributors_are_transactional() {
+        use serde_json::json;
+        for computed in [
+            "[std.string.uppercase \"old\"]",
+            "std.array.map (fun x => x) [\"OLD\"]",
+        ] {
+            let source = format!(
+                "{{blend={{files=[{{from_config={{items=[\"OLD\"]}} & {{items={computed}}}}}]}}}}"
+            );
+            let rewrite = locate_from_config(&source, 0, &test_metadata("darwin")).unwrap();
+            let result = surgical_rewrite(
+                &source,
+                rewrite.rewritable_spans(),
+                &json!({"items":["OLD"]}),
+                &json!({"items":["new"]}),
+                0,
+            )
+            .unwrap();
+            assert_eq!(result.new_source, source);
+            assert!(result.applied.is_empty());
+        }
+        let source = "{blend={files=[{from_config={items=[\"old\"]} & {items=[\"old\"]}}]}}";
+        let rewrite = locate_from_config(source, 0, &test_metadata("darwin")).unwrap();
+        let result = surgical_rewrite(
+            source,
+            rewrite.rewritable_spans(),
+            &json!({"items":["old"]}),
+            &json!({"items":["new"]}),
+            0,
+        )
+        .unwrap();
+        assert_eq!(result.new_source, source.replace("old", "new"));
+        assert_eq!(result.applied, vec![kp("items")]);
+    }
+
+    #[test]
+    fn array_rewrite_structure_path_checks_current_and_aborts_all_contributors() {
+        use crate::nickel::structure_map::build_structure_map;
+        use serde_json::json;
+        let source = "{blend={files=[{from_config={items=[\"OLD\"]} & {items=[std.string.uppercase \"old\"]}}]}}";
+        let rewrite = locate_from_config(source, 0, &test_metadata("darwin")).unwrap();
+        let structure = build_structure_map(source, 0).unwrap();
+        let edits = [FieldEdit::Modify {
+            path: kp("items"),
+            new_value: json!(["new"]),
+        }];
+        let result = surgical_rewrite_with_structure(
+            source,
+            &structure,
+            rewrite.rewritable_spans(),
+            &edits,
+            0,
+            Some(&json!({"items":["OLD"]})),
+        )
+        .unwrap();
+        assert_eq!(result.new_source, source);
+        assert!(result.applied.is_empty());
+        assert_eq!(result.unapplied, vec![kp("items")]);
+
+        let source = "{blend={files=[{from_config={items=[1]}}]}}";
+        let rewrite = locate_from_config(source, 0, &test_metadata("darwin")).unwrap();
+        let structure = build_structure_map(source, 0).unwrap();
+        let result = surgical_rewrite_with_structure(
+            source,
+            &structure,
+            rewrite.rewritable_spans(),
+            &edits,
+            0,
+            Some(&json!({"items":[2]})),
+        )
+        .unwrap();
+        assert_eq!(result.new_source, source);
+        assert!(result.applied.is_empty());
     }
 }

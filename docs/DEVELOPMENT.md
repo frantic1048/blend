@@ -229,12 +229,25 @@ representations:
 
 - `nickel-lang-parser` AST nodes and `TermPos` spans locate concrete values,
   including active `match` and `if` branches.
-- `tree-sitter-nickel` CST nodes retain record boundaries, field ranges, commas,
+- `tree-sitter-nickel` CST nodes retain record and array boundaries, field and element ranges, commas,
   indentation, and attached comments for structural insertion/deletion.
 
 `KeyPath` stores literal path segments so field names containing dots or
 brackets remain unambiguous. Edits are applied from the end of the source
 towards the beginning to preserve byte offsets.
+
+`src/nickel/array_rewrite.rs` validates literal array trees, matches exact
+values and remaining pair keys by occurrence, and reuses concrete element
+text for moves and recursive value edits. A rewrite is accepted only when its
+strictly parsed literal value equals the requested Target value. JSON integer
+and float representations compare by numeric value without rounding exact
+integers through floating point. Unary negation of a numeric literal is treated
+as a signed number; general arithmetic remains computed logic. Computed
+children and ambiguous surviving identical duplicates remain unapplied. All
+discovered concrete merge contributors for a path are planned together before
+applying any edits. Opaque merge operands (for example a record held in a
+variable) are not analyzed by this source map; it cannot guarantee agreement
+with those contributors.
 
 The resolution plan retains whether an unresolved node maps to a concrete
 editable declaration. Blend may rewrite such a value after a Target selection,

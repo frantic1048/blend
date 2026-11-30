@@ -532,7 +532,23 @@ pub fn build_structure_map(source: &str, file_entry_index: usize) -> Result<Stru
     })
 }
 
-/// Build RecordInfo for a record node, recursing into nested records
+/// Structure of an already validated standalone literal record. Used for
+/// records nested in arrays; offsets remain relative to the supplied text.
+pub(super) fn literal_record_structure(source: &str) -> Result<StructureMap> {
+    let tree = parse_source(source)?;
+    let record = descend_to_record(tree.root_node(), source)?;
+    let mut nested_records = HashMap::new();
+    let root = build_record_info(record, &KeyPath::root(), source, &mut nested_records)?;
+    let mut comments = Vec::new();
+    collect_comments(tree.root_node(), &mut comments);
+    Ok(StructureMap {
+        root,
+        nested_records,
+        merge_partners: Vec::new(),
+        comments,
+    })
+}
+
 fn build_record_info(
     record: tree_sitter::Node,
     path_prefix: &KeyPath,
@@ -912,7 +928,7 @@ mod tests {
 
         let structure = build_structure_map(source, 0).unwrap();
         let edits = vec![FieldEdit::Delete { path: kp("a") }];
-        let result = surgical_rewrite_with_structure(source, &structure, &[], &edits, 5)
+        let result = surgical_rewrite_with_structure(source, &structure, &[], &edits, 5, None)
             .unwrap()
             .new_source;
 
@@ -946,7 +962,7 @@ mod tests {
 
         let structure = build_structure_map(&source, 0).unwrap();
         let edits = vec![FieldEdit::Delete { path: kp("a") }];
-        let result = surgical_rewrite_with_structure(&source, &structure, &[], &edits, 5)
+        let result = surgical_rewrite_with_structure(&source, &structure, &[], &edits, 5, None)
             .unwrap()
             .new_source;
 
@@ -983,7 +999,7 @@ mod tests {
         let edits = vec![FieldEdit::Delete {
             path: kp("section.remove"),
         }];
-        let result = surgical_rewrite_with_structure(source, &structure, &[], &edits, 5)
+        let result = surgical_rewrite_with_structure(source, &structure, &[], &edits, 5, None)
             .unwrap()
             .new_source;
 
@@ -1018,7 +1034,7 @@ mod tests {
 
         let structure = build_structure_map(&source, 0).unwrap();
         let edits = vec![FieldEdit::Delete { path: kp("remove") }];
-        let result = surgical_rewrite_with_structure(&source, &structure, &[], &edits, 5)
+        let result = surgical_rewrite_with_structure(&source, &structure, &[], &edits, 5, None)
             .unwrap()
             .new_source;
 
@@ -1047,7 +1063,7 @@ mod tests {
 
         let structure = build_structure_map(source, 0).unwrap();
         let edits = vec![FieldEdit::Delete { path: kp("remove") }];
-        let result = surgical_rewrite_with_structure(source, &structure, &[], &edits, 5)
+        let result = surgical_rewrite_with_structure(source, &structure, &[], &edits, 5, None)
             .unwrap()
             .new_source;
 
@@ -1075,7 +1091,7 @@ mod tests {
 
         let structure = build_structure_map(source, 0).unwrap();
         let edits = vec![FieldEdit::Delete { path: kp("remove") }];
-        let result = surgical_rewrite_with_structure(source, &structure, &[], &edits, 5)
+        let result = surgical_rewrite_with_structure(source, &structure, &[], &edits, 5, None)
             .unwrap()
             .new_source;
 
@@ -1107,7 +1123,8 @@ mod tests {
         let structure = build_structure_map(source, 0).unwrap();
         let path = kp("remove");
         let edits = vec![FieldEdit::Delete { path: path.clone() }];
-        let outcome = surgical_rewrite_with_structure(source, &structure, &[], &edits, 5).unwrap();
+        let outcome =
+            surgical_rewrite_with_structure(source, &structure, &[], &edits, 5, None).unwrap();
 
         assert_eq!(outcome.new_source, source);
         assert!(outcome.applied.is_empty());

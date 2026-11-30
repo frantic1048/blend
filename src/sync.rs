@@ -397,28 +397,6 @@ pub fn pull_from_config(
         .as_ref()
         .context("resolver did not produce a concrete resource")?;
 
-    if dry_run {
-        log::info(&format!(
-            "[dry-run] Would update from_config in {}",
-            ncl_path.display()
-        ));
-        // Show branch context for non-trivial rewrites
-        for span in leaf_spans {
-            if !span.branch_context.is_empty() {
-                log::info(&format!(
-                    "  {} scoped under: {}",
-                    span.name,
-                    span.branch_context.join(" → ")
-                ));
-            }
-        }
-        // Dry-run: report the rewritable leaves as "would apply".
-        return Ok(PullReport {
-            applied: leaf_spans.iter().map(|s| s.path.clone()).collect(),
-            unapplied: vec![],
-        });
-    }
-
     // Detect indentation level from the first span
     let base_indent = if let Some(first) = leaf_spans.first() {
         nickel::ast_utils::detect_indent_level(&source, first.value_start)
@@ -450,6 +428,7 @@ pub fn pull_from_config(
                     leaf_spans,
                     &edits,
                     base_indent,
+                    Some(current_json),
                 )?
             }
         }
@@ -492,8 +471,27 @@ pub fn pull_from_config(
         });
     }
 
-    std::fs::write(&ncl_path, &outcome.new_source)
-        .with_context(|| format!("Failed to write {}", ncl_path.display()))?;
+    if dry_run {
+        log::info(&format!(
+            "[dry-run] Would update from_config in {}",
+            ncl_path.display()
+        ));
+        for span in leaf_spans
+            .iter()
+            .filter(|span| outcome.applied.contains(&span.path))
+        {
+            if !span.branch_context.is_empty() {
+                log::info(&format!(
+                    "  {} scoped under: {}",
+                    span.name,
+                    span.branch_context.join(" → ")
+                ));
+            }
+        }
+    } else {
+        std::fs::write(&ncl_path, &outcome.new_source)
+            .with_context(|| format!("Failed to write {}", ncl_path.display()))?;
+    }
 
     Ok(PullReport {
         applied: outcome.applied,
@@ -734,18 +732,6 @@ pub fn pull_from_config_keys_with_changes(
         .as_ref()
         .context("resolver did not produce a concrete resource")?;
 
-    if dry_run {
-        log::info(&format!(
-            "[dry-run] Would update {} keys in {}",
-            pulled_keys.len(),
-            ncl_path.display()
-        ));
-        return Ok(PullReport {
-            applied: pulled_keys.to_vec(),
-            unapplied: vec![],
-        });
-    }
-
     let base_indent = if let Some(first) = leaf_spans.first() {
         nickel::ast_utils::detect_indent_level(&source, first.value_start)
     } else {
@@ -786,6 +772,7 @@ pub fn pull_from_config_keys_with_changes(
                     leaf_spans,
                     &edits,
                     base_indent,
+                    Some(current_json),
                 )?
             }
             Err(_) => {
@@ -839,8 +826,16 @@ pub fn pull_from_config_keys_with_changes(
     }
 
     if outcome.changed() {
-        std::fs::write(&ncl_path, &outcome.new_source)
-            .with_context(|| format!("Failed to write {}", ncl_path.display()))?;
+        if dry_run {
+            log::info(&format!(
+                "[dry-run] Would update {} keys in {}",
+                report.applied.len(),
+                ncl_path.display()
+            ));
+        } else {
+            std::fs::write(&ncl_path, &outcome.new_source)
+                .with_context(|| format!("Failed to write {}", ncl_path.display()))?;
+        }
     }
 
     for field in rewrite_result.non_rewritable_fields() {
@@ -1460,5 +1455,115 @@ mod tests {
             compute_key_annotation(Some(&snapshot), &rendered, &deployed, &kp("a.b.c")),
             Some(KeyAnnotation::SourceChanged)
         );
+    }
+
+    #[test]
+    fn array_pull_selective_keys_preserves_other_changes_and_trivia() {
+        use clap::Parser;
+        use serde_json::json;
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        let root = temp.path().join("source");
+        let order = root.join("orders/arrays");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&order).unwrap();
+        let source = "{blend={files=[{name=\"settings.json\",from_config={\n  items = [\n    # keep\n    \"old\", # inline\n  ],\n  other = 1,\n}}]}}";
+        let path = order.join("order.ncl");
+        std::fs::write(&path, source).unwrap();
+        let target = home.join("settings.json");
+        std::fs::write(&target, json!({"items":["new"],"other":2}).to_string()).unwrap();
+        let cli = crate::cli::Cli::parse_from([
+            "blend",
+            "--home",
+            home.to_str().unwrap(),
+            "--blend-dir",
+            root.to_str().unwrap(),
+            "sync",
+        ]);
+        let ctx = Context::new(&cli).unwrap();
+        let report = pull_from_config_keys(
+            &ctx,
+            "arrays",
+            0,
+            &target,
+            nickel::Format::Json,
+            &[kp("items")],
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.applied, vec![kp("items")]);
+        assert!(report.unapplied.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            source.replace("\"old\"", "\"new\"")
+        );
+    }
+
+    #[test]
+    fn array_pull_dry_run_plans_the_same_edits_without_writing() {
+        use clap::Parser;
+        for config in [
+            "[\"old\"]",
+            "[std.string.uppercase \"old\"]",
+            "[\"old\",\"old\"]",
+        ] {
+            for selective in [false, true] {
+                let temp = TempDir::new().unwrap();
+                let root = temp.path().join("source");
+                let home = temp.path().join("home");
+                let order = root.join("orders/arrays");
+                std::fs::create_dir_all(&home).unwrap();
+                std::fs::create_dir_all(&order).unwrap();
+                let source = format!(
+                    "{{blend={{files=[{{name=\"settings.json\",from_config={config}}}]}}}}"
+                );
+                let path = order.join("order.ncl");
+                std::fs::write(&path, &source).unwrap();
+                let target = home.join("settings.json");
+                // The duplicate case keeps one identical survivor, which is
+                // ambiguous. The other cases exercise safe and computed edits.
+                std::fs::write(
+                    &target,
+                    if config.contains(",") {
+                        "[\"old\",\"new\"]"
+                    } else {
+                        "[\"new\"]"
+                    },
+                )
+                .unwrap();
+                let cli = crate::cli::Cli::parse_from([
+                    "blend",
+                    "--home",
+                    home.to_str().unwrap(),
+                    "--blend-dir",
+                    root.to_str().unwrap(),
+                    "sync",
+                ]);
+                let ctx = Context::new(&cli).unwrap();
+                let pull = |dry_run| {
+                    if selective {
+                        pull_from_config_keys(
+                            &ctx,
+                            "arrays",
+                            0,
+                            &target,
+                            nickel::Format::Json,
+                            &[KeyPath::root()],
+                            dry_run,
+                        )
+                        .unwrap()
+                    } else {
+                        pull_from_config(&ctx, "arrays", 0, &target, nickel::Format::Json, dry_run)
+                            .unwrap()
+                    }
+                };
+                let preview = pull(true);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+                let actual = pull(false);
+                assert_eq!(preview.applied, actual.applied);
+                assert_eq!(preview.unapplied, actual.unapplied);
+                assert_eq!(actual.any_applied(), config == "[\"old\"]");
+            }
+        }
     }
 }

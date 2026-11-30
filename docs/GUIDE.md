@@ -609,6 +609,18 @@ insertions/deletions. Computed expressions, resolver logic, and ambiguous
 structure require manual declaration edits. Blend degrades per field instead of
 claiming that every generated configuration is reversible.
 
+Literal arrays retain their element formatting and comments during reverse
+sync, including ordered `space_pair_lines` data with repeated keys. Exact
+values are matched first in occurrence order; remaining pairs match by key,
+and other remaining values match by occurrence. Matched elements carry their
+leading comments and inline comments when moved. Deleted elements lose those
+attached comments; comments after the last element stay with the closing
+bracket. Inserted elements use the surrounding array's layout. If an edit
+changes the number of indistinguishable duplicate elements while retaining
+some of them, Blend leaves the array for manual editing rather than guessing
+which copy owns a comment. Arrays containing computed expressions also require
+manual editing.
+
 ## Safety boundaries
 
 Blend distinguishes filesystem node type from content. It does not follow an
