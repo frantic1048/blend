@@ -1,3 +1,4 @@
+mod array_rewrite;
 pub mod ast_utils;
 mod diagnostics;
 pub mod key_path;

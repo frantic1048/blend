@@ -3959,3 +3959,239 @@ fn test_sync_dry_run_logs_source_changed_annotation_in_diff_summary() {
         "dry-run must not mutate snapshot or deployed bytes"
     );
 }
+
+/// Exercise the full-entry text-diff pull used by Kitty, including repeated
+/// keys. Every byte outside the changed literal must survive.
+#[test]
+fn test_array_pull_space_pairs_preserves_source_trivia() {
+    let home = TempDir::new().unwrap();
+    let temp = TempDir::new().unwrap();
+    copy_shared_order_files(temp.path());
+    let order = orders_dir(temp.path()).join("pairs");
+    std::fs::create_dir_all(&order).unwrap();
+    let source = r#"{
+  blend = {
+    prefix = ["~/"],
+    files = [{
+      name = "kitty.conf",
+      format = "space_pair_lines",
+      from_config = [
+        # Font
+        ["font_size", "16.0"],
+
+        # Shortcuts
+        ["map", "cmd+c copy_to_clipboard"], # inline
+        ["map", "cmd+v paste_from_clipboard"],
+      ],
+    }],
+  },
+}"#;
+    let path = order.join("order.ncl");
+    std::fs::write(&path, source).unwrap();
+    std::fs::write(
+        home.path().join("kitty.conf"),
+        "font_size 16.0\nmap cmd+c new_action\nmap cmd+v paste_from_clipboard\n",
+    )
+    .unwrap();
+    let result = run_blend(
+        home.path(),
+        temp.path(),
+        &["sync", "--force-target-to-source", "pairs"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        source.replace("cmd+c copy_to_clipboard", "cmd+c new_action")
+    );
+    // A second pull must be a no-op and the rewritten Order must evaluate.
+    let result = run_blend(home.path(), temp.path(), &["check", "pairs"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn test_array_pull_structural_changes_and_computed_refusal() {
+    for (config, target, expected) in [
+        (
+            "[\n # A\n [\"alpha\", \"one\"],\n # M\n [\"map\", \"old\"],\n # Gone\n [\"gone\", \"x\"],\n]",
+            "map new\ninserted x\nalpha one\n",
+            Some(["# M", "# A"]),
+        ),
+        (
+            "[\n # preserve logic\n [\"alpha\", std.string.uppercase \"one\"],\n]",
+            "alpha two\n",
+            None,
+        ),
+    ] {
+        let home = TempDir::new().unwrap();
+        let temp = TempDir::new().unwrap();
+        copy_shared_order_files(temp.path());
+        let order = orders_dir(temp.path()).join("pairs");
+        std::fs::create_dir_all(&order).unwrap();
+        let source = format!(
+            "{{ blend = {{ prefix = [\"~/\"], files = [{{ name = \"pairs.conf\", format = \"space_pair_lines\", from_config = {config} }}] }} }}"
+        );
+        let path = order.join("order.ncl");
+        std::fs::write(&path, &source).unwrap();
+        std::fs::write(home.path().join("pairs.conf"), target).unwrap();
+        let result = run_blend(
+            home.path(),
+            temp.path(),
+            &["sync", "--force-target-to-source", "pairs"],
+        );
+        let actual = std::fs::read_to_string(&path).unwrap();
+        if let Some([first, second]) = expected {
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(actual.find(first) < actual.find(second), "{actual}");
+            assert!(!actual.contains("# Gone"));
+            let result = run_blend(
+                home.path(),
+                temp.path(),
+                &["view", "--content-only", "pairs"],
+            );
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&result.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| line.starts_with("map ")
+                        || line.starts_with("alpha ")
+                        || line.starts_with("inserted "))
+                    .collect::<Vec<_>>()
+                    == target.lines().collect::<Vec<_>>(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+        } else {
+            assert_eq!(actual, source);
+            let diagnostics = format!(
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(
+                diagnostics.contains("Cannot apply") || diagnostics.contains("could not"),
+                "{diagnostics}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_array_pull_with_record_insert_delete_preserves_trivia() {
+    let home = TempDir::new().unwrap();
+    let temp = TempDir::new().unwrap();
+    copy_shared_order_files(temp.path());
+    let order = orders_dir(temp.path()).join("arrays");
+    std::fs::create_dir_all(&order).unwrap();
+    let source = r#"{
+  blend = {
+    prefix = ["~/"],
+    files = [{
+      name = "settings.json",
+      from_config = {
+        items = [
+          # keep this
+          "old", # inline
+        ],
+        # removed field
+        obsolete = true,
+      },
+    }],
+  },
+}"#;
+    let path = order.join("order.ncl");
+    std::fs::write(&path, source).unwrap();
+    std::fs::write(
+        home.path().join("settings.json"),
+        r#"{"items":["new"],"added":true}"#,
+    )
+    .unwrap();
+    let result = run_blend(
+        home.path(),
+        temp.path(),
+        &["sync", "--force-target-to-source", "arrays"],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let actual = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        actual.contains("# keep this\n          \"new\", # inline"),
+        "{actual}"
+    );
+    assert!(actual.contains("added = true"));
+    assert!(!actual.contains("obsolete"));
+    assert!(!actual.contains("# removed field"));
+    let result = run_blend(home.path(), temp.path(), &["check", "arrays"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn test_array_pull_numeric_values_preserve_source_trivia() {
+    for (config, target, expected) in [
+        (
+            "[\n  # signed\n  -1,\n  2,\n]",
+            "[3, 2]",
+            "[\n  # signed\n  3,\n  2,\n]",
+        ),
+        (
+            "[\n  # whole float\n  1.0,\n  2,\n]",
+            "[1.0, 3]",
+            "[\n  # whole float\n  1.0,\n  3,\n]",
+        ),
+    ] {
+        let home = TempDir::new().unwrap();
+        let temp = TempDir::new().unwrap();
+        copy_shared_order_files(temp.path());
+        let order = orders_dir(temp.path()).join("numeric");
+        std::fs::create_dir_all(&order).unwrap();
+        let source = format!(
+            "{{ blend = {{ prefix = [\"~/\"], files = [{{ name = \"values.json\", from_config = {config} }}] }} }}"
+        );
+        let path = order.join("order.ncl");
+        std::fs::write(&path, &source).unwrap();
+        std::fs::write(home.path().join("values.json"), target).unwrap();
+        let result = run_blend(
+            home.path(),
+            temp.path(),
+            &["sync", "--force-target-to-source", "numeric"],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            source.replace(config, expected)
+        );
+        let result = run_blend(home.path(), temp.path(), &["check", "numeric"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
