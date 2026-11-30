@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.6](https://github.com/frantic1048/blend/compare/blend-v0.4.5...blend-v0.4.6) - 2026-11-30
+
+
+### Fixed
+- preserve Nickel array syntax during reverse sync
+
 ## [0.4.5](https://github.com/frantic1048/blend/compare/blend-v0.4.4...blend-v0.4.5) - 2026-11-26
 
 
