@@ -354,11 +354,69 @@ extension and otherwise uses plaintext.
 | `toml` | JSON-compatible record/array/scalars | Semantic |
 | `json` | JSON-compatible value | Semantic; target parsing may accept JSONC syntax |
 | `jsonc` | JSON-compatible value | Semantic; generated output does not preserve target comments |
+| `git_config` | Record of Git sections and keys | Semantic; edits preserve the surrounding document |
 | `yaml` | JSON-compatible value | Semantic YAML 1.2 |
 | `space_pair_lines` | Array of `[key, value]` pairs | Text |
 | `space_record_lines` | Record rendered as `key value` | Semantic record |
 | `equals_record_lines` | Record rendered as `key=value` | Semantic record |
 | `plaintext` | String, or literal `from_file` content | Text |
+
+### Manage keys in a shared Git config
+
+Set `format = "git_config"` explicitly on a `from_config` entry.
+
+```nickel
+{
+  blend = {
+    files = [{
+      name = ".gitconfig",
+      prefix = ["~/"],
+      format = "git_config",
+      from_config = {
+        core.editor = "nvim",
+        "filter.lfs".required = "true",
+        "credential.https://example.com".helper = ["", "store"],
+      },
+    }],
+  },
+}
+```
+
+Use lowercase section and variable names in Nickel. Git matches those names
+without regard to case. Write a subsection as part of a quoted section key
+such as `"filter.lfs"`. The first dot separates the section from the subsection.
+Quoted Git subsections retain their case. Git's legacy dotted subsection headers
+are read with a lowercase subsection.
+
+Every value is a string, including booleans and numbers: write
+`core.autocrlf = "false"`, not `false`. A string represents one occurrence. A
+nonempty array represents the complete list of occurrences for that key, in
+file order. `null` represents a bare key without an equals sign. An empty
+string represents an explicit empty value. Give Nickel the value Git should
+read. For instance, a Nickel raw string can hold a shell command without
+doubling its backslashes for Git config syntax.
+
+A declared key owns all of its occurrences in the file. Declaring
+`include.path = "work.inc"` replaces every existing `include.path` with that
+one value; list all of them to keep the others. Use `'Absent` to delete every
+occurrence. Omitted keys and sections stay as they are. `'Enforce` on a whole
+section, such as `push = 'Enforce { default = "simple" }`, owns that section:
+keys missing from the record are deleted.
+
+Blend edits a single UTF-8 file. Include directives stay in place unless
+explicitly changed, and Git resolves them when it reads the file. Blend updates
+existing occurrences in order, removes surplus occurrences together with their
+lines, and inserts extra ones after the last existing occurrence of the key. New
+keys go after the last entry in the last matching section, with that entry's
+indentation. Git applies settings in file order and reads an included file at
+its directive, so later values win. New sections therefore go before the first
+include directive meant to override settings: any `includeIf`, or an `include`
+that follows other settings. A plain `include` before any settings acts as
+defaults and stays first. Generated files list include directives after all
+settings. New include directives go at the end of the file. Values are quoted
+only when Git would otherwise read them differently. A comment after a value
+that becomes a bare key moves to its own line above the key. A satisfied
+declaration leaves the file untouched.
 
 ### YAML contract
 

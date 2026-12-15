@@ -489,7 +489,7 @@ pub fn pull_from_config(
             }
         }
     } else {
-        std::fs::write(&ncl_path, &outcome.new_source)
+        crate::compose::replace_order_source(&ncl_path, &source, &outcome.new_source)
             .with_context(|| format!("Failed to write {}", ncl_path.display()))?;
     }
 
@@ -833,7 +833,7 @@ pub fn pull_from_config_keys_with_changes(
                 ncl_path.display()
             ));
         } else {
-            std::fs::write(&ncl_path, &outcome.new_source)
+            crate::compose::replace_order_source(&ncl_path, &source, &outcome.new_source)
                 .with_context(|| format!("Failed to write {}", ncl_path.display()))?;
         }
     }

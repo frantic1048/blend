@@ -21,6 +21,7 @@ use crate::output::log;
 
 #[derive(Debug, Default)]
 pub struct FileResolution {
+    pub git_observation: Option<String>,
     pub automatic_source_paths: HashSet<crate::nickel::key_path::KeyPath>,
     pub manual_resolution_paths: HashSet<crate::nickel::key_path::KeyPath>,
     pub resource_disposition: ResourceDisposition,
@@ -68,6 +69,8 @@ pub enum SourceManifest {
 /// A build is optionally bound to the Source destination set validated by sync.
 #[derive(Debug, Clone)]
 pub struct BuildResult {
+    /// Original Git document used for this plan, if the Target was a regular file.
+    pub git_observation: Option<String>,
     pub validated_source: Option<SourceManifest>,
     pub kind: ResourceKind,
     /// Target path (expanded)
@@ -227,21 +230,34 @@ pub fn resolve_file_entry(
     entry: &FileEntry,
     target: &Path,
 ) -> Result<(FileEntry, FileResolution)> {
-    if !has_resolution_semantics {
+    let git_config = entry.effective_format() == Format::GitConfig;
+    if !has_resolution_semantics && !git_config {
         return Ok((entry.clone(), FileResolution::default()));
     }
     let evaluator = NickelEvaluator::new(&ctx.metadata);
-    let target_value = read_target_config(entry, target)?;
-    let plan = evaluator.resolve_config(
-        &order_dir.join("order.ncl"),
-        file_entry_index,
-        target_value.as_ref(),
-    )?;
+    let observed = read_target_config(entry, target)?;
+    let target_value = observed.as_ref().map(|(value, _)| value);
+    let mut plan =
+        evaluator.resolve_config(&order_dir.join("order.ncl"), file_entry_index, target_value)?;
+    if git_config {
+        for path in plan.automatic.iter().chain(&plan.manual) {
+            crate::formats::git_config::validate_path(path)?;
+        }
+        if let (Some(source), Some(target)) = (&mut plan.source, target_value) {
+            crate::formats::git_config::preserve_omitted(
+                source,
+                target,
+                &crate::nickel::key_path::KeyPath::root(),
+                &|path| plan.automatic.contains(path) || plan.manual.contains(path),
+            );
+        }
+    }
     let mut evaluated_entry = entry.clone();
     evaluated_entry.from_config = Some(plan.source.unwrap_or(serde_json::Value::Null));
     Ok((
         evaluated_entry,
         FileResolution {
+            git_observation: observed.filter(|_| git_config).map(|(_, bytes)| bytes),
             automatic_source_paths: plan.automatic,
             manual_resolution_paths: plan.manual,
             resource_disposition: plan.resource,
@@ -258,6 +274,7 @@ fn build_file_entry(
     resolution: FileResolution,
 ) -> Result<BuildResult> {
     let FileResolution {
+        git_observation,
         automatic_source_paths,
         manual_resolution_paths,
         resource_disposition,
@@ -272,6 +289,7 @@ fn build_file_entry(
     if entry.effective_kind() == ResourceKind::Directory || entry.link_to.is_some() {
         return Ok(BuildResult {
             validated_source: None,
+            git_observation: None,
             kind: entry.effective_kind(),
             target,
             content: String::new(),
@@ -313,6 +331,7 @@ fn build_file_entry(
             })?;
             return Ok(BuildResult {
                 validated_source: None,
+                git_observation: None,
                 kind: ResourceKind::Symlink,
                 target,
                 content: String::new(),
@@ -335,6 +354,7 @@ fn build_file_entry(
 
         return Ok(BuildResult {
             validated_source: None,
+            git_observation: None,
             kind: crate::nickel::ResourceKind::Content,
             target,
             content: String::new(),
@@ -366,6 +386,7 @@ fn build_file_entry(
 
         return Ok(BuildResult {
             validated_source: None,
+            git_observation,
             kind: crate::nickel::ResourceKind::Content,
             target,
             content,
@@ -393,7 +414,10 @@ fn build_file_entry(
     ))
 }
 
-fn read_target_config(entry: &FileEntry, target: &Path) -> Result<Option<serde_json::Value>> {
+fn read_target_config(
+    entry: &FileEntry,
+    target: &Path,
+) -> Result<Option<(serde_json::Value, String)>> {
     let Some(_) = &entry.from_config else {
         return Ok(None);
     };
@@ -410,7 +434,7 @@ fn read_target_config(entry: &FileEntry, target: &Path) -> Result<Option<serde_j
                 target.display()
             )
         })?;
-    Ok(Some(value))
+    Ok(Some((value, content)))
 }
 
 fn ensure_dir(path: &Path) -> Result<()> {
@@ -499,6 +523,22 @@ fn set_immutable_flag_recursive(dir: &Path) -> Result<()> {
 
 /// Write build result to target
 pub fn write_result(result: &BuildResult, dry_run: bool) -> Result<()> {
+    let git_config = result.format == Format::GitConfig
+        && matches!(
+            result.resource_disposition,
+            ResourceDisposition::Present | ResourceDisposition::Absent
+        );
+    // Hold the observed inode's lock while publishing. Another Blend writer
+    // that opened the old inode before replacement will recheck the live path.
+    let _lock = if git_config && !dry_run && result.git_observation.is_some() {
+        Some(lock_regular_file(&result.target)?)
+    } else {
+        None
+    };
+    if git_config {
+        check_file_observation(&result.target, result.git_observation.as_deref())?;
+    }
+
     match result.resource_disposition {
         ResourceDisposition::Absent => return remove_exact_node(&result.target, dry_run),
         ResourceDisposition::Unmanaged | ResourceDisposition::Unresolved => return Ok(()),
@@ -568,6 +608,19 @@ pub fn write_result(result: &BuildResult, dry_run: bool) -> Result<()> {
             }
         }
     } else {
+        let updated;
+        let content = if let Some(current) = &result.git_observation {
+            updated = crate::formats::git_config::update(current, &result.content).with_context(
+                || format!("Could not edit Git config {}", result.target.display()),
+            )?;
+            if current == &updated {
+                reconcile_file_mode(result, dry_run)?;
+                return Ok(());
+            }
+            &updated
+        } else {
+            &result.content
+        };
         if dry_run {
             prepare_exact_node(&result.target, NodeKind::File, true)?;
             log::info(&format!("Would write to {}", result.target.display()));
@@ -586,12 +639,16 @@ pub fn write_result(result: &BuildResult, dry_run: bool) -> Result<()> {
             None,
             result.immutable,
             |file| {
-                file.write_all(result.content.as_bytes()).with_context(|| {
+                file.write_all(content.as_bytes()).with_context(|| {
                     format!(
                         "Failed to write replacement for {}",
                         result.target.display()
                     )
-                })
+                })?;
+                if git_config {
+                    check_file_observation(&result.target, result.git_observation.as_deref())?;
+                }
+                Ok(())
             },
         )?;
     }
@@ -685,6 +742,42 @@ fn copy_file(
             )
         })?;
         Ok(())
+    })
+}
+
+fn lock_regular_file(path: &Path) -> Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = open_regular_file_no_follow(path)?;
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    file.lock()
+        .with_context(|| format!("Failed to lock {}", path.display()))?;
+    Ok(file)
+}
+
+fn check_file_observation(path: &Path, expected: Option<&str>) -> Result<()> {
+    let current = if node_kind(path)? == Some(NodeKind::File) {
+        Some(std::fs::read_to_string(path)?)
+    } else {
+        None
+    };
+    anyhow::ensure!(
+        current.as_deref() == expected,
+        "{} changed during reconciliation; retry sync",
+        path.display()
+    );
+    Ok(())
+}
+
+pub(crate) fn replace_order_source(path: &Path, observed: &str, updated: &str) -> Result<()> {
+    let _lock = lock_regular_file(path)?;
+    check_file_observation(path, Some(observed))?;
+    atomic_replace_file(path, None, None, false, |file| {
+        file.write_all(updated.as_bytes())?;
+        check_file_observation(path, Some(observed))
     })
 }
 
@@ -1658,6 +1751,7 @@ mod tests {
 
         let result = BuildResult {
             validated_source: None,
+            git_observation: None,
             kind: crate::nickel::ResourceKind::Content,
             target: linked_parent.join("config.txt"),
             content: "new content\n".to_string(),
@@ -1702,6 +1796,7 @@ mod tests {
 
         let result = BuildResult {
             validated_source: None,
+            git_observation: None,
             kind: crate::nickel::ResourceKind::Content,
             target: target.clone(),
             content: "new content\n".to_string(),
@@ -1792,6 +1887,7 @@ mod tests {
 
         let result = BuildResult {
             validated_source: None,
+            git_observation: None,
             kind: crate::nickel::ResourceKind::Content,
             target: target.clone(),
             content: "new".to_string(),
@@ -1829,6 +1925,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn source_replacement_rejects_an_obsolete_pull() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("order.ncl");
+        std::fs::write(&source, "first").unwrap();
+        replace_order_source(&source, "first", "second").unwrap();
+        let error = replace_order_source(&source, "first", "third").unwrap_err();
+        assert!(error.to_string().contains("changed during reconciliation"));
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "second");
+    }
+
+    #[test]
+    fn git_write_rejects_changes_since_the_resolver_observation() {
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join(".gitconfig");
+        let observed = "[core]\neditor = old\n";
+        let current = "[core]\neditor = old\npager = changed\n";
+        std::fs::write(&target, current).unwrap();
+        let entry = serde_json::from_value(serde_json::json!({
+            "name": ".gitconfig",
+            "format": "git_config",
+            "from_config": { "core": { "editor": "new" } },
+        }))
+        .unwrap();
+        let built = build_file_entry(
+            temp.path(),
+            &entry,
+            target.clone(),
+            vec![],
+            FileResolution {
+                git_observation: Some(observed.into()),
+                ..FileResolution::default()
+            },
+        )
+        .unwrap();
+        let error = write_result(&built, false).unwrap_err();
+        assert!(error.to_string().contains("changed during reconciliation"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), current);
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn test_write_result_directory_clears_immutable_only_for_managed_files() {
@@ -1848,6 +1984,7 @@ mod tests {
 
         let result = BuildResult {
             validated_source: None,
+            git_observation: None,
             kind: crate::nickel::ResourceKind::Content,
             target: target.clone(),
             content: String::new(),

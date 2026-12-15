@@ -272,8 +272,8 @@ pub fn cmd_sync(
                     }
                     Err(e) => {
                         log::error(&format!(
-                            "Failed to apply Source -> Target for {}:{}: {}",
-                            order_name, result.name, e
+                            "Failed to apply Source -> Target for {}:{}: {e:#}",
+                            order_name, result.name
                         ));
                         build_errors += 1;
                     }
@@ -438,6 +438,7 @@ pub fn cmd_sync(
         }
         let use_per_key = is_from_config
             && ((matches!(mode, SyncMode::Interactive) && can_pull)
+                || (result.format == nickel::Format::GitConfig && !structural_mismatch)
                 || !result.automatic_source_paths.is_empty()
                 || !result.manual_resolution_paths.is_empty())
             && target_is_parseable;
@@ -708,7 +709,17 @@ pub fn cmd_sync(
             }
 
             // Build merged JSON from the decisions that actually applied
-            let merged = sync::build_merged_json(&source_json, &target_json, &decisions);
+            let merged = if format == nickel::Format::GitConfig {
+                crate::formats::git_config::merge_selected(
+                    &source_json,
+                    target_json,
+                    decisions.iter().filter_map(|(path, side)| {
+                        (*side == KeyResolution::Source).then_some(path)
+                    }),
+                )
+            } else {
+                sync::build_merged_json(&source_json, &target_json, &decisions)
+            };
 
             // Write merged result to target
             match format_renderer.render(&merged) {
@@ -724,6 +735,7 @@ pub fn cmd_sync(
                     }
                     let merged_result = BuildResult {
                         validated_source: None,
+                        git_observation: result.git_observation.clone(),
                         kind: crate::nickel::ResourceKind::Content,
                         target: result.target.clone(),
                         content: merged_content,
@@ -762,8 +774,8 @@ pub fn cmd_sync(
                         }
                         Err(e) => {
                             log::error(&format!(
-                                "Failed to write merged {}:{}: {}",
-                                order_name, result.name, e
+                                "Failed to write merged {}:{}: {e:#}",
+                                order_name, result.name
                             ));
                             build_errors += 1;
                         }

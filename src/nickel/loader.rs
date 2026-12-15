@@ -258,6 +258,25 @@ let loaded_files = std.array.map (fun entry =>
         Ok(())
     }
 
+    pub fn validate_git_config(&self, ncl_path: &Path, index: usize) -> Result<()> {
+        use crate::formats::{FormatRenderer, git_config::GitConfig};
+
+        if let Some(value) = self
+            .evaluate_resolution(ncl_path, index, None)?
+            .into_validation_probe()
+        {
+            let rendered = GitConfig.render(&value)?;
+            let observed = GitConfig.parse(&rendered)?;
+            if let Some(value) = self
+                .evaluate_resolution(ncl_path, index, Some(&observed))?
+                .into_validation_probe()
+            {
+                GitConfig.render(&value)?;
+            }
+        }
+        Ok(())
+    }
+
     fn evaluate_resolution(
         &self,
         ncl_path: &Path,

@@ -22,7 +22,9 @@ fn validate_order_semantics(
             continue;
         }
 
-        if order.entry_has_resolution_semantics(file_entry_index) {
+        if file_entry.effective_format() == crate::nickel::Format::GitConfig {
+            evaluator.validate_git_config(&order_dir.join("order.ncl"), file_entry_index)?;
+        } else if order.entry_has_resolution_semantics(file_entry_index) {
             evaluator.validate_config(&order_dir.join("order.ncl"), file_entry_index)?;
         }
 
