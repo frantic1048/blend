@@ -237,19 +237,11 @@ pub fn resolve_file_entry(
     let evaluator = NickelEvaluator::new(&ctx.metadata);
     let observed = read_target_config(entry, target)?;
     let target_value = observed.as_ref().map(|(value, _)| value);
-    let mut plan =
+    let plan =
         evaluator.resolve_config(&order_dir.join("order.ncl"), file_entry_index, target_value)?;
     if git_config {
         for path in plan.automatic.iter().chain(&plan.manual) {
             crate::formats::git_config::validate_path(path)?;
-        }
-        if let (Some(source), Some(target)) = (&mut plan.source, target_value) {
-            crate::formats::git_config::preserve_omitted(
-                source,
-                target,
-                &crate::nickel::key_path::KeyPath::root(),
-                &|path| plan.automatic.contains(path) || plan.manual.contains(path),
-            );
         }
     }
     let mut evaluated_entry = entry.clone();

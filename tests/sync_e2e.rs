@@ -4212,6 +4212,58 @@ fn stamp_git_target(path: &Path) -> std::time::SystemTime {
 }
 
 #[test]
+fn git_config_reports_target_only_keys_and_sections_until_resolved() {
+    let home = TempDir::new().unwrap();
+    let blend = TempDir::new().unwrap();
+    copy_shared_order_files(blend.path());
+    let order = orders_dir(blend.path()).join("git");
+    std::fs::create_dir_all(&order).unwrap();
+    let path = home.path().join(".gitconfig");
+    let original = "[core]\neditor = vim\npager = less\n[include]\npath = local.inc\n";
+    for (policy, args) in [
+        ("", &["sync", "--force-source-to-target", "git"][..]),
+        (
+            " |> blend.with_target_only 'Unresolved",
+            &["sync", "--force-source-to-target", "git"],
+        ),
+        (" |> blend.with_target_only 'Absent", &["sync", "git"]),
+    ] {
+        let source = r#"let { Order, .. } = import "../order.contract.ncl" in
+{
+  blend.files = [{
+    name = ".gitconfig",
+    prefix = ["~/"],
+    format = "git_config",
+    from_config = { core = { editor = "vim" }POLICY }POLICY,
+  }],
+} | Order"#
+            .replace("POLICY", policy);
+        std::fs::write(order.join("order.ncl"), source).unwrap();
+        std::fs::write(&path, original).unwrap();
+        let view = run_blend(home.path(), blend.path(), &["view", "git"]);
+        assert!(view.status.success(), "{view:?}");
+        let diff = String::from_utf8_lossy(&view.stdout);
+        assert!(diff.contains("pager") && diff.contains("include"), "{diff}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        if policy.is_empty() {
+            let preview = run_blend(home.path(), blend.path(), &["sync", "--dry-run", "git"]);
+            assert!(preview.status.success(), "{preview:?}");
+            let prompts = String::from_utf8_lossy(&preview.stdout);
+            assert_eq!(prompts.matches("would prompt").count(), 2, "{prompts}");
+        }
+        let sync = run_blend(home.path(), blend.path(), args);
+        assert!(sync.status.success(), "{sync:?}");
+        let edited = std::fs::read_to_string(&path).unwrap();
+        if policy.ends_with("'Unresolved") {
+            assert_eq!(edited, original);
+        } else {
+            assert!(edited.contains("editor = vim"));
+            assert!(!edited.contains("pager") && !edited.contains("local.inc"));
+        }
+    }
+}
+
+#[test]
 fn git_config_sync_preserves_the_document_and_skips_satisfied_writes() {
     use std::os::unix::fs::MetadataExt;
 
@@ -4223,20 +4275,22 @@ fn git_config_sync_preserves_the_document_and_skips_satisfied_writes() {
     let source = order.join("order.ncl");
     std::fs::write(
         &source,
-        r#"
+        r#"let { Order, .. } = import "../order.contract.ncl" in
 {
   blend = { files = [{
     name = ".gitconfig",
     prefix = ["~/"],
     format = "git_config",
     from_config = {
-      core.multi = ["FIRST", null, "third"],
-      core.remove = 'Absent,
+      core = {
+        multi = ["FIRST", null, "third"],
+        remove = 'Absent,
+      } |> blend.with_target_only 'Unmanaged,
       push = 'Enforce { default = "simple" },
       "filter.Tool".clean = m%"sed -e 's/^proxy=/#proxy=/'"%,
-    },
+    } |> blend.with_target_only 'Unmanaged,
   }] },
-}
+} | Order
 "#,
     )
     .unwrap();
@@ -4313,7 +4367,7 @@ fn git_config_adopts_a_target_value_without_rewriting_the_target() {
     name = ".gitconfig",
     prefix = ["~/"],
     format = "git_config",
-    from_config = { "filter.Tool".clean = "cat" },
+    from_config = { "filter.Tool".clean = "cat", "filter.Tool".unrelated = 'Unmanaged },
   }] },
 }
 "#,
@@ -4341,5 +4395,5 @@ fn git_config_adopts_a_target_value_without_rewriting_the_target() {
         "{adopted}\n{}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert!(!adopted.contains("unrelated"));
+    assert!(adopted.contains("unrelated = 'Unmanaged"));
 }
