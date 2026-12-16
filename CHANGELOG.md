@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.7](https://github.com/frantic1048/blend/compare/blend-v0.4.6...blend-v0.4.7) - 2026-12-16
+
+
+### Added
+- support surgical Git config sync
+
 ## [0.4.6](https://github.com/frantic1048/blend/compare/blend-v0.4.5...blend-v0.4.6) - 2026-11-30
 
 
