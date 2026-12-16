@@ -332,8 +332,8 @@ setup cannot deploy to a real home.
 
 ## Adding a format
 
-1. Add the `Format` variant and extension inference in
-   `src/nickel/schema.rs`.
+1. Add the `Format` variant in `src/nickel/schema.rs`. Add extension inference
+   when existing entries using the extension can safely opt in.
 2. Implement `FormatRenderer` under `src/formats/`.
 3. Add the dispatcher arm in `src/formats.rs`.
 4. Select semantic or text comparison explicitly.

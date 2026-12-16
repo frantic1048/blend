@@ -29,6 +29,8 @@ serde-saphyr = "=2.0.0"
 toml = "1.0"
 indexmap = { version = "2", features = ["serde"] }
 json-strip-comments = "3"
+gix-config = { version = "=0.63.0", features = ["sha1"] }
+bstr = "1"
 
 # Diff
 similar = "3"

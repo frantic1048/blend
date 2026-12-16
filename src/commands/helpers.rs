@@ -683,6 +683,7 @@ mod tests {
         std::fs::write(&file_path, "content").unwrap();
         let result = BuildResult {
             validated_source: None,
+            git_observation: None,
             kind: crate::nickel::ResourceKind::Content,
             target: temp.path().join("target"),
             content: String::new(),
@@ -721,6 +722,7 @@ mod tests {
 
         let result = BuildResult {
             validated_source: None,
+            git_observation: None,
             kind: crate::nickel::ResourceKind::Content,
             target,
             content: String::new(),
@@ -761,6 +763,7 @@ mod tests {
 
         let result = BuildResult {
             validated_source: None,
+            git_observation: None,
             kind: crate::nickel::ResourceKind::Content,
             target,
             content: String::new(),
@@ -794,6 +797,7 @@ mod tests {
 
         let result = BuildResult {
             validated_source: None,
+            git_observation: None,
             kind: crate::nickel::ResourceKind::Content,
             target,
             content: String::new(),
@@ -824,6 +828,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let result = BuildResult {
             validated_source: None,
+            git_observation: None,
             kind: crate::nickel::ResourceKind::Content,
             target: temp.path().to_path_buf(),
             content: "rendered".to_string(),
@@ -853,6 +858,7 @@ mod tests {
 
         let result = BuildResult {
             validated_source: None,
+            git_observation: None,
             kind: crate::nickel::ResourceKind::Content,
             target,
             content: "prefix=/source\nprefix-extra=source\n".to_string(),
@@ -892,6 +898,7 @@ mod tests {
         std::fs::write(src_dir.join("b.conf"), "new\n").unwrap();
         let result = BuildResult {
             validated_source: None,
+            git_observation: None,
             kind: crate::nickel::ResourceKind::Content,
             target: tgt_dir,
             content: String::new(),
@@ -937,6 +944,7 @@ mod tests {
         std::fs::write(tgt_dir.join("settings"), "fixed=1\nrandom=xyz\n").unwrap();
         let result = BuildResult {
             validated_source: None,
+            git_observation: None,
             kind: crate::nickel::ResourceKind::Content,
             target: tgt_dir,
             content: String::new(),

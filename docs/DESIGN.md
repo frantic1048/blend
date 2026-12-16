@@ -72,6 +72,18 @@ Keeping both modes explicit is preferable to pretending one representation is
 ideal for stable declarative settings, GUI-churned files, scripts, and entire
 configuration directories.
 
+### Shared Git configuration
+
+Git reads include directives at their position in the file, and repeated
+settings can carry order-dependent meaning. Rebuilding the document from
+records would lose placement information and comments. Blend resolves owned
+keys as structured values, then edits their occurrences in the original
+document. The ownership boundary is the physical file. Git evaluates
+includes and computes the effective configuration for each invocation.
+
+A write based on an out-of-date observation stops and asks for a fresh sync
+so a plan computed against one document cannot overwrite a newer version.
+
 ## Constraints instead of named merge modes
 
 Practical dotfiles need policies such as:

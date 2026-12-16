@@ -4195,3 +4195,151 @@ fn test_array_pull_numeric_values_preserve_source_trivia() {
         );
     }
 }
+
+fn stamp_git_target(path: &Path) -> std::time::SystemTime {
+    use std::{
+        fs::{File, FileTimes},
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000)))
+        .unwrap();
+    path.metadata().unwrap().modified().unwrap()
+}
+
+#[test]
+fn git_config_sync_preserves_the_document_and_skips_satisfied_writes() {
+    use std::os::unix::fs::MetadataExt;
+
+    let home = TempDir::new().unwrap();
+    let blend = TempDir::new().unwrap();
+    copy_shared_order_files(blend.path());
+    let order = orders_dir(blend.path()).join("git");
+    std::fs::create_dir_all(&order).unwrap();
+    let source = order.join("order.ncl");
+    std::fs::write(
+        &source,
+        r#"
+{
+  blend = { files = [{
+    name = ".gitconfig",
+    prefix = ["~/"],
+    format = "git_config",
+    from_config = {
+      core.multi = ["FIRST", null, "third"],
+      core.remove = 'Absent,
+      push = 'Enforce { default = "simple" },
+      "filter.Tool".clean = m%"sed -e 's/^proxy=/#proxy=/'"%,
+    },
+  }] },
+}
+"#,
+    )
+    .unwrap();
+    let path = home.path().join(".gitconfig");
+    let original = concat!(
+        "# shared\r\n",
+        "[CORE]\r\n  Multi = first # keep\r\n  remove = yes\r\n",
+        "[include]\r\n  path = missing.inc\r\n",
+        "[core]\r\n  multi = second\r\n  unmanaged = keep\r\n",
+        "[push]\r\n  default = matching\r\n  followTags = true\r\n",
+        "[includeIf \"gitdir:~/work/\"]\r\n  path = missing-work.inc",
+    );
+    std::fs::write(&path, original).unwrap();
+    let sync = |args: &[&str]| {
+        let output = run_blend(home.path(), blend.path(), args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    sync(&["sync", "--force-source-to-target", "git"]);
+    let edited = std::fs::read_to_string(&path).unwrap();
+    // A new section goes before the first include after other settings, so
+    // the include still wins.
+    assert!(edited.contains(concat!(
+        "[CORE]\r\n  Multi = FIRST # keep\r\n",
+        "[filter \"Tool\"]\r\n\tclean = \"sed -e 's/^proxy=/#proxy=/'\"\r\n",
+        "[include]\r\n",
+    )));
+    assert!(!edited.contains("remove"));
+    assert!(edited.contains("[push]\r\n  default = simple\r\n[includeIf"));
+    assert!(!edited.contains("followTags"));
+    assert!(edited.contains("[core]\r\n  multi\r\n  multi = third\r\n  unmanaged = keep"));
+    assert!(edited.ends_with("[includeIf \"gitdir:~/work/\"]\r\n  path = missing-work.inc"));
+    assert!(edited.contains("s/^proxy=/#proxy=/"));
+    let inode = std::fs::metadata(&path).unwrap().ino();
+    let modified = stamp_git_target(&path);
+    sync(&["sync", "--force-source-to-target", "git"]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+    assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+
+    std::fs::write(&path, "[broken\n").unwrap();
+    let output = run_blend(
+        home.path(),
+        blend.path(),
+        &["sync", "--force-source-to-target", "git"],
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("malformed"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[broken\n");
+
+    std::fs::remove_file(&path).unwrap();
+    sync(&["sync", "--force-source-to-target", "git"]);
+    let created = std::fs::read_to_string(&path).unwrap();
+    assert!(created.contains("[filter \"Tool\"]"));
+    assert!(!created.contains("missing.inc"));
+}
+
+#[test]
+fn git_config_adopts_a_target_value_without_rewriting_the_target() {
+    let home = TempDir::new().unwrap();
+    let blend = TempDir::new().unwrap();
+    copy_shared_order_files(blend.path());
+    let order = orders_dir(blend.path()).join("git");
+    std::fs::create_dir_all(&order).unwrap();
+    let source = order.join("order.ncl");
+    std::fs::write(
+        &source,
+        r#"
+{
+  blend = { files = [{
+    name = ".gitconfig",
+    prefix = ["~/"],
+    format = "git_config",
+    from_config = { "filter.Tool".clean = "cat" },
+  }] },
+}
+"#,
+    )
+    .unwrap();
+    let path = home.path().join(".gitconfig");
+    let original = "[filter \"Tool\"]\n\tclean = sed\n\tunrelated = keep";
+    std::fs::write(&path, original).unwrap();
+    let modified = stamp_git_target(&path);
+    let output = run_blend(
+        home.path(),
+        blend.path(),
+        &["sync", "--force-target-to-source", "git"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+    let adopted = std::fs::read_to_string(&source).unwrap();
+    assert!(
+        adopted.contains("\"sed\""),
+        "{adopted}\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!adopted.contains("unrelated"));
+}

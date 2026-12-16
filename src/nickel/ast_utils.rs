@@ -551,14 +551,13 @@ fn collect_fields_from_record_with_prefix<'ast>(
     non_rewritable: &mut Vec<NonRewritableField>,
 ) {
     for fd in record.field_defs {
-        let field_name = match fd.path_as_ident() {
-            Some(id) => id.label().to_string(),
-            None => continue,
+        // Each parsed path element is one key. A quoted key can contain
+        // literal dots even when it is part of a dotted declaration.
+        let Some(full_path) = fd.path.iter().try_fold(prefix.clone(), |path, element| {
+            element.try_as_ident().map(|id| path.child(id.label()))
+        }) else {
+            continue;
         };
-
-        // Real segment boundary: `field_name` is ONE key, even if it contains
-        // literal dots or brackets (e.g. "[javascript]" or "editor.fontSize").
-        let full_path = prefix.child(field_name);
         let full_name = full_path.to_string();
 
         let value = match &fd.value {

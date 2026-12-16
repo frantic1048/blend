@@ -1,4 +1,5 @@
 mod delimited;
+pub(crate) mod git_config;
 mod json;
 mod jsonc;
 mod plaintext;
@@ -30,6 +31,7 @@ pub trait FormatRenderer {
 /// Get a renderer for the given format
 pub fn get_renderer(format: Format) -> Box<dyn FormatRenderer> {
     match format {
+        Format::GitConfig => Box::new(git_config::GitConfig),
         Format::Toml => Box::new(TomlRenderer),
         Format::Json => Box::new(JsonRenderer),
         Format::Yaml => Box::new(YamlRenderer),

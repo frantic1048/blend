@@ -51,8 +51,24 @@ pub fn semantic_diff_keys(
     let gen_value = renderer.parse(generated)?;
     let dep_value = renderer.parse(deployed)?;
 
-    let gen_filtered = filter_keys(&gen_value, ignore_keys);
-    let dep_filtered = filter_keys(&dep_value, ignore_keys);
+    let mut gen_filtered = filter_keys(&gen_value, ignore_keys);
+    let mut dep_filtered = filter_keys(&dep_value, ignore_keys);
+    if format == Format::GitConfig
+        && let (Some(source), Some(target)) =
+            (gen_filtered.as_object_mut(), dep_filtered.as_object_mut())
+    {
+        // Git settings, rather than section headers, are the sync unit.
+        for section in source.keys() {
+            target
+                .entry(section.clone())
+                .or_insert_with(|| serde_json::json!({}));
+        }
+        for section in target.keys() {
+            source
+                .entry(section.clone())
+                .or_insert_with(|| serde_json::json!({}));
+        }
+    }
 
     let mut changes = Vec::new();
     collect_key_changes(&gen_filtered, &dep_filtered, &KeyPath::root(), &mut changes);

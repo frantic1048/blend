@@ -11,6 +11,7 @@ pub enum Format {
     Toml,
     Json,
     Jsonc,
+    GitConfig,
     Yaml,
     SpacePairLines,
     SpaceRecordLines,
@@ -118,6 +119,9 @@ pub struct FileEntry {
 impl FileEntry {
     /// Validate kind-specific inputs and infer a missing name from from_file.
     pub fn resolve_defaults(&mut self) -> Result<()> {
+        if self.effective_format() == Format::GitConfig && self.from_config.is_none() {
+            bail!("git_config requires from_config");
+        }
         match self.effective_kind() {
             ResourceKind::Content => {
                 if self.from_file.is_some() == self.from_config.is_some() {

@@ -199,6 +199,7 @@ pub fn diff_configs(
         Format::Toml
         | Format::Json
         | Format::Jsonc
+        | Format::GitConfig
         | Format::Yaml
         | Format::SpaceRecordLines
         | Format::EqualsRecordLines => semantic_diff(format, generated, deployed, ignore_keys),
@@ -218,6 +219,7 @@ pub fn diff_configs_with_base(
         Format::Toml
         | Format::Json
         | Format::Jsonc
+        | Format::GitConfig
         | Format::Yaml
         | Format::SpaceRecordLines
         | Format::EqualsRecordLines => {
