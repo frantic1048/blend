@@ -327,35 +327,6 @@ impl Document {
     }
 }
 
-/// Carry through Git keys omitted from a sparse declaration. A resolution
-/// decision at a missing path still needs to reach the normal sync flow.
-pub(crate) fn preserve_omitted(
-    source: &mut Value,
-    target: &Value,
-    path: &KeyPath,
-    explicit: &impl Fn(&KeyPath) -> bool,
-) {
-    if explicit(path) {
-        return;
-    }
-    if let (Some(source), Some(target)) = (source.as_object_mut(), target.as_object()) {
-        for (key, value) in target {
-            let child = path.child(key.clone());
-            if let Some(current) = source.get_mut(key) {
-                preserve_omitted(current, value, &child, explicit);
-            } else if value.is_object() {
-                let mut record = Value::Object(Map::new());
-                preserve_omitted(&mut record, value, &child, explicit);
-                if record.as_object().is_some_and(|r| !r.is_empty()) {
-                    source.insert(key.clone(), record);
-                }
-            } else if !explicit(&child) {
-                source.insert(key.clone(), value.clone());
-            }
-        }
-    }
-}
-
 // Git reads an unquoted value up to a comment character and trims its ends.
 // Quote only values that would otherwise read differently.
 fn needs_quotes(value: &str) -> bool {

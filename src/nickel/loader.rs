@@ -571,6 +571,11 @@ mod tests {
         name = "absent.json",
         from_config = { declared = 1 } |> blend.with_target_only 'Absent,
       },
+      {
+        name = ".gitconfig",
+        format = "git_config",
+        from_config = { core.editor = "vim" },
+      },
     ],
   },
 } | Order)"#,
@@ -595,6 +600,23 @@ mod tests {
             .unwrap();
         assert_eq!(absent.source, Some(serde_json::json!({"declared": 1})));
         assert!(absent.automatic.contains(&KeyPath::root().child("extra")));
+
+        let git = evaluator
+            .resolve_config(
+                &order_path,
+                2,
+                Some(&serde_json::json!({
+                    "core": {"editor": "vim", "pager": "less"},
+                    "include": {"path": "local.inc"}
+                })),
+            )
+            .unwrap();
+        assert_eq!(
+            git.source,
+            Some(serde_json::json!({"core": {"editor": "vim"}}))
+        );
+        assert!(git.automatic.is_empty());
+        assert!(git.manual.is_empty());
     }
 
     #[test]

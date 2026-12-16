@@ -363,9 +363,14 @@ extension and otherwise uses plaintext.
 
 ### Manage keys in a shared Git config
 
-Set `format = "git_config"` explicitly on a `from_config` entry.
+Set `format = "git_config"` explicitly on a `from_config` entry. By default,
+Blend reports Target-only sections and keys as unresolved drift, including
+`include` and `includeIf` entries. To manage only selected settings, apply
+`blend.with_target_only 'Unmanaged` to the outer record for other sections
+and to each shared section for other keys.
 
 ```nickel
+let { Order, .. } = import "../order.contract.ncl" in
 {
   blend = {
     files = [{
@@ -373,14 +378,20 @@ Set `format = "git_config"` explicitly on a `from_config` entry.
       prefix = ["~/"],
       format = "git_config",
       from_config = {
-        core.editor = "nvim",
-        "filter.lfs".required = "true",
-        "credential.https://example.com".helper = ["", "store"],
-      },
+        core = { editor = "nvim" } |> blend.with_target_only 'Unmanaged,
+        "filter.lfs" = { required = "true" } |> blend.with_target_only 'Unmanaged,
+        "credential.https://example.com" = {
+          helper = ["", "store"],
+        } |> blend.with_target_only 'Unmanaged,
+      } |> blend.with_target_only 'Unmanaged,
     }],
   },
-}
+} | Order
 ```
+
+**Upgrading from 0.4.7:** That version implicitly ignored omitted settings.
+Review `blend view` before syncing. Add the policies above to retain that
+behavior. Otherwise, `--force-source-to-target` can remove omitted settings.
 
 Use lowercase section and variable names in Nickel. Git matches those names
 without regard to case. Write a subsection as part of a quoted section key
@@ -399,12 +410,12 @@ doubling its backslashes for Git config syntax.
 A declared key owns all of its occurrences in the file. Declaring
 `include.path = "work.inc"` replaces every existing `include.path` with that
 one value; list all of them to keep the others. Use `'Absent` to delete every
-occurrence. Omitted keys and sections stay as they are. `'Enforce` on a whole
+occurrence. `'Enforce` on a whole
 section, such as `push = 'Enforce { default = "simple" }`, owns that section:
 keys missing from the record are deleted.
 
-Blend edits a single UTF-8 file. Include directives stay in place unless
-explicitly changed, and Git resolves them when it reads the file. Blend updates
+Blend edits a single UTF-8 file. Git resolves includes when it reads
+the file. Blend leaves unchanged directives in place. It updates
 existing occurrences in order, removes surplus occurrences together with their
 lines, and inserts extra ones after the last existing occurrence of the key. New
 keys go after the last entry in the last matching section, with that entry's
