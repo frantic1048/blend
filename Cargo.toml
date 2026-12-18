@@ -10,7 +10,7 @@ exclude = ["/website/", "/.gitattributes", "/.github/workflows/website-ci.yml"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-walkdir = "2"
+walkdir = "3"
 globset = "0.4"
 console = "0.16"
 tempfile = "=3.27.0"
