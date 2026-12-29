@@ -2,10 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use crate::fs_node::open_regular_file_no_follow;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context as AnyhowContext, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -606,7 +610,7 @@ pub fn write_result(result: &BuildResult, dry_run: bool) -> Result<()> {
                 || format!("Could not edit Git config {}", result.target.display()),
             )?;
             if current == &updated {
-                reconcile_file_mode(result, dry_run)?;
+                reconcile_file_metadata(result, dry_run)?;
                 return Ok(());
             }
             &updated
@@ -892,80 +896,71 @@ fn atomic_replace_file(
     Ok(())
 }
 
-#[cfg(unix)]
-fn open_regular_file_no_follow(path: &Path) -> Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .with_context(|| {
-            format!(
-                "Failed to open regular file {} without following links",
-                path.display()
-            )
-        })?;
-    if !file
-        .metadata()
-        .with_context(|| format!("Failed to inspect open file {}", path.display()))?
-        .file_type()
-        .is_file()
-    {
-        return Err(anyhow::anyhow!(
-            "Target changed type while reconciling {}",
-            path.display()
-        ));
-    }
-    Ok(file)
+pub struct FileDrift {
+    pub mode: Option<(u32, u32)>,
+    pub immutable: bool,
 }
 
-/// Return managed regular Target files whose declared Unix mode has drifted.
-pub fn mode_mismatches(result: &BuildResult) -> Result<Vec<(PathBuf, u32)>> {
-    let Some(expected) = result.mode else {
+impl FileDrift {
+    pub fn inspect(path: &Path, mode: Option<u32>, immutable: bool) -> Result<Self> {
+        let mode = match mode {
+            Some(expected) => file_mode_mismatch(path, expected)?.map(|actual| (actual, expected)),
+            None => None,
+        };
+        let immutable = immutable
+            && immutable::missing(path).unwrap_or_else(|error| {
+                log::warn(&format!(
+                    "Could not check immutable flag on {}: {error:#}",
+                    path.display()
+                ));
+                false
+            });
+        Ok(Self { mode, immutable })
+    }
+}
+
+/// Inspect only managed regular files below matching directory nodes.
+fn file_metadata_mismatches(result: &BuildResult) -> Result<Vec<(PathBuf, FileDrift)>> {
+    if result.mode.is_none() && !result.immutable {
         return Ok(Vec::new());
-    };
-
-    #[cfg(not(unix))]
-    return Err(anyhow::anyhow!("'mode' is only supported on Unix targets"));
-
-    #[cfg(unix)]
-    {
-        let targets = if result.is_plaintext && result.source_is_directory() {
-            if node_kind(&result.target)? != Some(NodeKind::Directory) {
-                return Ok(Vec::new());
-            }
-            let mut targets = Vec::new();
-            for file in result.managed_source_files()? {
-                let mut parent = result.target.clone();
-                let mut valid = true;
-                if let Some(relative_parent) = file.rel_path.parent() {
-                    for component in relative_parent.components() {
-                        parent.push(component);
-                        if node_kind(&parent)? != Some(NodeKind::Directory) {
-                            valid = false;
-                            break;
-                        }
+    }
+    let targets = if result.is_plaintext && result.source_is_directory() {
+        if node_kind(&result.target)? != Some(NodeKind::Directory) {
+            return Ok(Vec::new());
+        }
+        let mut targets = Vec::new();
+        for file in result.managed_source_files()? {
+            let mut parent = result.target.clone();
+            let mut valid = true;
+            if let Some(relative_parent) = file.rel_path.parent() {
+                for component in relative_parent.components() {
+                    parent.push(component);
+                    if node_kind(&parent)? != Some(NodeKind::Directory) {
+                        valid = false;
+                        break;
                     }
                 }
-                if valid {
-                    targets.push(result.target.join(file.rel_path));
-                }
             }
-            targets
-        } else {
-            vec![result.target.clone()]
-        };
-
-        let mut mismatches = Vec::new();
-        for target in targets {
-            if node_kind(&target)? != Some(NodeKind::File) {
-                continue;
-            }
-            if let Some(actual) = file_mode_mismatch(&target, expected)? {
-                mismatches.push((target, actual));
+            if valid {
+                targets.push(result.target.join(file.rel_path));
             }
         }
-        Ok(mismatches)
+        targets
+    } else {
+        vec![result.target.clone()]
+    };
+
+    let mut mismatches = Vec::new();
+    for target in targets {
+        if node_kind(&target)? != Some(NodeKind::File) {
+            continue;
+        }
+        let drift = FileDrift::inspect(&target, result.mode, result.immutable)?;
+        if drift.mode.is_some() || drift.immutable {
+            mismatches.push((target, drift));
+        }
     }
+    Ok(mismatches)
 }
 
 /// Compare directory permissions without following the final node.
@@ -1020,30 +1015,31 @@ pub fn file_mode_mismatch(path: &Path, expected: u32) -> Result<Option<u32>> {
     }
 }
 
-/// Enforce declared file modes independently of content reconciliation.
-/// Returns whether any regular Target file needed a mode correction.
-pub fn reconcile_file_mode(result: &BuildResult, dry_run: bool) -> Result<bool> {
-    let Some(expected) = result.mode else {
-        return Ok(false);
-    };
-    let mismatches = mode_mismatches(result)?;
-    for (target, actual) in &mismatches {
+/// Enforce metadata without rewriting content. Mode repair already restores
+/// declared immutability, so a file with both differences needs only one repair.
+pub fn reconcile_file_metadata(result: &BuildResult, dry_run: bool) -> Result<bool> {
+    let mut changed = false;
+    for (target, drift) in file_metadata_mismatches(result)? {
         if dry_run {
-            log::info(&format!(
-                "Would change mode of {} from {:04o} to {:04o}",
-                target.display(),
-                actual,
-                expected
-            ));
-            continue;
-        }
-
-        #[cfg(unix)]
-        {
-            reconcile_regular_file_mode(target, expected, result.immutable)?;
+            if let Some((actual, expected)) = drift.mode {
+                log::info(&format!(
+                    "Would change mode of {} from {actual:04o} to {expected:04o}",
+                    target.display()
+                ));
+            }
+            if drift.immutable {
+                log::info(&format!("Would set immutable flag on {}", target.display()));
+            }
+            changed = true;
+        } else if let Some((_actual, expected)) = drift.mode {
+            #[cfg(unix)]
+            reconcile_regular_file_mode(&target, expected, result.immutable)?;
+            changed = true;
+        } else {
+            changed |= immutable::repair(&target);
         }
     }
-    Ok(!mismatches.is_empty())
+    Ok(changed)
 }
 
 #[cfg(unix)]

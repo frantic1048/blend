@@ -5,6 +5,80 @@ use anyhow::Result;
 
 use crate::output::log;
 
+/// A missing flag is actionable only on platforms that support it.
+#[cfg(target_os = "macos")]
+pub fn missing(path: &Path) -> Result<bool> {
+    use std::os::macos::fs::MetadataExt;
+    let metadata = path.symlink_metadata()?;
+    Ok(metadata.is_file() && metadata.st_flags() & libc::UF_IMMUTABLE == 0)
+}
+
+#[cfg(target_os = "linux")]
+pub fn missing(path: &Path) -> Result<bool> {
+    // statx can inspect even mode 0000. Fall back to the existing ioctl on
+    // older kernels and filesystems that do not advertise the attribute.
+    #[cfg(target_env = "gnu")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
+        let result = unsafe {
+            libc::statx(
+                libc::AT_FDCWD,
+                name.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+                libc::STATX_BASIC_STATS,
+                stat.as_mut_ptr(),
+            )
+        };
+        if result == 0 {
+            let stat = unsafe { stat.assume_init() };
+            let flag = libc::STATX_ATTR_IMMUTABLE as u64;
+            if stat.stx_attributes_mask & flag != 0 {
+                return Ok(u32::from(stat.stx_mode) & libc::S_IFMT == libc::S_IFREG
+                    && stat.stx_attributes & flag == 0);
+            }
+        }
+    }
+    let file = crate::fs_node::open_regular_file_no_follow(path)?;
+    Ok(platform::get_flags(&file, path)? & platform::FS_IMMUTABLE_FL == 0)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn missing(_path: &Path) -> Result<bool> {
+    Ok(false)
+}
+
+/// Preserve the best-effort policy for filesystems or accounts that cannot set flags.
+pub fn repair(path: &Path) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let result = match crate::fs_node::open_regular_file_no_follow(path) {
+        Ok(file) => platform::set_file(&file, path),
+        #[cfg(target_os = "macos")]
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied) =>
+        {
+            set_no_follow(path)
+        }
+        Err(error) => Err(error),
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    return false;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn(&format!(
+                "Failed to set immutable flag on {}: {error:#}",
+                path.display()
+            ));
+            false
+        }
+    }
+}
+
 #[cfg(not(unix))]
 pub fn clear(path: &Path, warn_on_failure: bool) -> Result<()> {
     if !path.exists() {
@@ -128,7 +202,11 @@ mod platform {
             return Err(std::io::Error::last_os_error())
                 .with_context(|| format!("lstat failed on {}", path.display()));
         }
-        let flags = unsafe { stat.assume_init().st_flags };
+        let stat = unsafe { stat.assume_init() };
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            anyhow::bail!("Expected regular file at {}", path.display());
+        }
+        let flags = stat.st_flags;
         let next_flags = update_flags(flags);
         if next_flags == flags {
             return Ok(());
@@ -208,7 +286,7 @@ mod platform {
 
     use anyhow::{Context, Result};
 
-    const FS_IMMUTABLE_FL: libc::c_uint = 0x0000_0010;
+    pub(super) const FS_IMMUTABLE_FL: libc::c_uint = 0x0000_0010;
 
     pub fn set(path: &Path) -> Result<()> {
         update(path, |flags| flags | FS_IMMUTABLE_FL)
@@ -265,7 +343,7 @@ mod platform {
         Ok(())
     }
 
-    fn get_flags(file: &File, path: &Path) -> Result<libc::c_uint> {
+    pub(super) fn get_flags(file: &File, path: &Path) -> Result<libc::c_uint> {
         let mut flags: libc::c_uint = 0;
         let result = unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
         if result == -1 {

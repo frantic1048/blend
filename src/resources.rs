@@ -927,7 +927,7 @@ pub fn sync_resource(
                     validate_adoption_target(&adoption.resource)
                 })?;
                 if adoption.resource.kind == ResourceKind::Content {
-                    crate::compose::reconcile_file_mode(&adoption.resource, false)?;
+                    crate::compose::reconcile_file_metadata(&adoption.resource, false)?;
                 }
             }
         }
@@ -1174,7 +1174,7 @@ value=1},format="json"}]}}"#,
             .unwrap();
         bind_source_manifest(&ownership, tree).unwrap();
         crate::compose::write_result(tree, false).unwrap();
-        crate::compose::reconcile_file_mode(tree, false).unwrap();
+        crate::compose::reconcile_file_metadata(tree, false).unwrap();
         assert_eq!(
             std::fs::read_to_string(home.join("tree/first")).unwrap(),
             "validated"

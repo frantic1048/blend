@@ -44,6 +44,34 @@ pub fn node_kind(path: &Path) -> io::Result<Option<NodeKind>> {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn open_regular_file_no_follow(path: &Path) -> anyhow::Result<std::fs::File> {
+    use anyhow::Context;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "Failed to open regular file {} without following links",
+                path.display()
+            )
+        })?;
+    if !file
+        .metadata()
+        .with_context(|| format!("Failed to inspect open file {}", path.display()))?
+        .file_type()
+        .is_file()
+    {
+        return Err(anyhow::anyhow!(
+            "Target changed type while reconciling {}",
+            path.display()
+        ));
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
