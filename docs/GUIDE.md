@@ -181,7 +181,7 @@ prefixes.
 | `link_to` | Symlink entry | Exact literal destination; exclusive with `from_file` |
 | `exclude` | `from_file` directory | Glob patterns omitted from the merged Source view |
 | `local` | `from_file` directory | Machine-local overlay merged over tracked Source |
-| `immutable` | Entry | Apply the platform immutable flag after deployment |
+| `immutable` | Entry | Enforce the platform immutable flag on managed regular files |
 | `mode` | Regular file or directory resource | Enforce a Unix mode written as four octal digits, such as `"0600"` |
 | `ignore` | Order or entry | Legacy diff filtering; new structured Orders should use resolution primitives |
 
@@ -336,8 +336,13 @@ files = [
 ]
 ```
 
-`immutable` applies the platform immutable flag after deployment. It can
-protect either copied `from_file` content or rendered `from_config` content.
+`immutable = true` protects copied `from_file` and rendered `from_config` files.
+For a directory Source, it applies only to the managed regular files.
+On macOS and Linux, `status` reports a missing flag even when content and mode
+match. `sync --dry-run` previews the repair. `sync` restores the flag in place
+without prompting, regardless of sync direction. Omitting `immutable` or setting
+it to `false` leaves the flag unmanaged on otherwise unchanged files.
+
 Blend clears the flag before replacing a managed Target and reapplies it when
 requested. A failure to update the flag is reported as a warning because
 permissions and filesystem support vary.

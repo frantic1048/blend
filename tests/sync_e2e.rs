@@ -139,6 +139,115 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn test_immutable_drift_is_independent_of_content() {
+    let home = TempDir::new().unwrap();
+    let blend_dir = TempDir::new().unwrap();
+    copy_shared_order_files(blend_dir.path());
+    let order = orders_dir(blend_dir.path()).join("locked");
+    std::fs::create_dir_all(order.join("tree")).unwrap();
+    std::fs::write(order.join("tree/managed"), "same").unwrap();
+    std::fs::write(order.join("plain"), "same").unwrap();
+    std::fs::write(
+        order.join("order.ncl"),
+        r#"let { Order, .. } = import "../order.contract.ncl" in
+{ blend = { prefix = ["~/"], files = [
+    { from_file = "plain", immutable = true, mode = "0600" },
+    { from_file = "tree", immutable = true },
+    { name = "rendered.json", from_config = { key = 1 }, immutable = true },
+] } } | Order
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir(home.path().join("tree")).unwrap();
+    for name in ["plain", "tree/managed", "tree/unmanaged"] {
+        std::fs::write(home.path().join(name), "same").unwrap();
+    }
+    std::fs::write(home.path().join("rendered.json"), r#"{"key":1}"#).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let plain = home.path().join("plain");
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(target_os = "macos")]
+    let _cleanup = {
+        struct Unlock(PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = Command::new("chflags")
+                    .args(["-R", "nouchg"])
+                    .arg(&self.0)
+                    .status();
+            }
+        }
+        Unlock(home.path().to_owned())
+    };
+    let run = |args: &[&str]| {
+        let output = run_blend(home.path(), blend_dir.path(), args);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(run(&["status"]).matches('≠').count(), 3);
+    let preview = run(&["sync", "--dry-run"]);
+    assert_eq!(
+        preview.matches("Would set immutable flag on").count(),
+        3,
+        "{preview}"
+    );
+    assert!(!preview.contains("unmanaged"));
+    assert_eq!(run(&["status"]).matches('≠').count(), 3);
+
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let combined = run(&["sync", "--dry-run"]);
+    assert!(combined.contains("from 0644 to 0600"), "{combined}");
+    assert_eq!(combined.matches("Would set immutable flag on").count(), 3);
+    assert_eq!(
+        plain.metadata().unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    // Linux requires CAP_LINUX_IMMUTABLE for real flag changes.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        use std::os::unix::fs::MetadataExt as UnixMetadataExt;
+        let paths = ["plain", "tree/managed", "rendered.json"].map(|name| home.path().join(name));
+        let inodes = paths.each_ref().map(|path| path.metadata().unwrap().ino());
+        let repaired = run(&["sync"]);
+        let status = run(&["status"]);
+        let again = run(&["sync"]);
+        let flags = paths
+            .each_ref()
+            .map(|path| path.metadata().unwrap().st_flags());
+        assert_eq!(
+            plain.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(flags.iter().all(|flags| flags & libc::UF_IMMUTABLE != 0));
+        assert_eq!(
+            home.path()
+                .join("tree/unmanaged")
+                .metadata()
+                .unwrap()
+                .st_flags()
+                & libc::UF_IMMUTABLE,
+            0
+        );
+        assert_eq!(
+            paths.each_ref().map(|path| path.metadata().unwrap().ino()),
+            inodes
+        );
+        assert!(
+            repaired.contains("Sync complete: 3 Source -> Target"),
+            "{repaired}"
+        );
+        assert_eq!(status.matches('✓').count(), 3);
+        assert!(
+            again.contains("Sync complete: 0 Source -> Target"),
+            "{again}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn test_sync_enforces_declared_mode_independently_of_content() {

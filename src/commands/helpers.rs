@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result};
 use console::style;
 
-use crate::compose::{BuildResult, discover_orders, file_mode_mismatch};
+use crate::compose::{BuildResult, FileDrift, discover_orders};
 #[cfg(test)]
 use crate::compose::{build_glob_set, collect_merged_files};
 use crate::context::Context;
@@ -69,7 +69,7 @@ pub fn compute_managed_dir_diffs(
 ) -> Result<Vec<FileDiffResult>> {
     let exclude = build_glob_set(exclude_patterns)?;
     let merged = collect_merged_files(source_dir, local_dir, exclude.as_ref())?;
-    compare_managed_files(&merged, target_dir, ignore_keys, None)
+    compare_managed_files(&merged, target_dir, ignore_keys, None, false)
 }
 
 fn compare_managed_files(
@@ -77,47 +77,62 @@ fn compare_managed_files(
     target_dir: &std::path::Path,
     ignore_keys: &[String],
     mode: Option<u32>,
+    immutable: bool,
 ) -> Result<Vec<FileDiffResult>> {
     let managed_files: Vec<_> = files
         .iter()
         .map(|file| (file.source.clone(), file.rel_path.clone()))
         .collect();
     let mut diffs = diff_managed_files(&managed_files, target_dir, ignore_keys)?;
-    if let Some(expected) = mode {
-        for diff in &mut diffs {
-            if diff.expected_kind != NodeKind::File {
-                continue;
-            }
-            let target = target_dir.join(&diff.rel_path);
-            if let Some(actual) = file_mode_mismatch(&target, expected)? {
-                diff.has_changes = true;
-                let annotation = format!("mode {:04o} -> {:04o}", actual, expected);
-                if diff.diff_output.is_empty() {
-                    diff.diff_output = annotation;
-                } else {
-                    diff.diff_output.push('\n');
-                    diff.diff_output.push_str(&annotation);
-                }
-            }
+    for diff in &mut diffs {
+        if diff.expected_kind == NodeKind::File && diff.target_kind == Some(NodeKind::File) {
+            diff.has_changes |= annotate_metadata(
+                &target_dir.join(&diff.rel_path),
+                mode,
+                immutable,
+                &mut diff.diff_output,
+            )?;
         }
     }
     Ok(diffs)
 }
 
+fn annotate_metadata(
+    path: &std::path::Path,
+    mode: Option<u32>,
+    immutable: bool,
+    output: &mut String,
+) -> Result<bool> {
+    let drift = FileDrift::inspect(path, mode, immutable)?;
+    let mut append = |line: &str| {
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(line);
+    };
+    if let Some((actual, expected)) = drift.mode {
+        append(&format!("mode {actual:04o} -> {expected:04o}"));
+    }
+    if drift.immutable {
+        append("immutable false -> true");
+    }
+    Ok(drift.mode.is_some() || drift.immutable)
+}
+
 /// Compute the diff between a build result and the deployed file
 pub fn compute_diff_for_result(result: &BuildResult) -> Result<DiffResult> {
-    compute_diff_for_result_with_mode(result, true)
+    compute_diff_for_result_with_metadata(result, true)
 }
 
-/// Compute content and type differences without including declared mode drift.
+/// Compute content and type differences without including declared metadata drift.
 /// Sync uses this before enforcing a mode that may remove read access.
 pub fn compute_content_diff_for_result(result: &BuildResult) -> Result<DiffResult> {
-    compute_diff_for_result_with_mode(result, false)
+    compute_diff_for_result_with_metadata(result, false)
 }
 
-fn compute_diff_for_result_with_mode(
+fn compute_diff_for_result_with_metadata(
     result: &BuildResult,
-    include_mode: bool,
+    include_metadata: bool,
 ) -> Result<DiffResult> {
     let target_kind = node_kind(&result.target)
         .with_context(|| format!("could not inspect target {}", result.target.display()))?;
@@ -160,7 +175,7 @@ fn compute_diff_for_result_with_mode(
         return Ok(
             match crate::compose::directory_mode_mismatch(
                 &result.target,
-                if include_mode { result.mode } else { None },
+                if include_metadata { result.mode } else { None },
             )? {
                 Some(actual) => DiffResult::with_changes(format!(
                     "directory mode {:04o} -> {:04o}",
@@ -178,7 +193,8 @@ fn compute_diff_for_result_with_mode(
                     &result.managed_source_files()?,
                     &result.target,
                     &result.ignore_keys,
-                    include_mode.then_some(result.mode).flatten(),
+                    include_metadata.then_some(result.mode).flatten(),
+                    include_metadata && result.immutable,
                 )?;
                 return Ok(aggregate_dir_diff(&file_diffs));
             }
@@ -223,18 +239,13 @@ fn compute_diff_for_result_with_mode(
         }
     };
 
-    if include_mode
-        && let Some(expected) = result.mode
-        && let Some(actual) = file_mode_mismatch(&result.target, expected)?
-    {
-        let annotation = format!("mode {:04o} -> {:04o}", actual, expected);
-        if diff.output.is_empty() {
-            diff.output = annotation;
-        } else {
-            diff.output.push('\n');
-            diff.output.push_str(&annotation);
-        }
-        diff.has_changes = true;
+    if include_metadata {
+        diff.has_changes |= annotate_metadata(
+            &result.target,
+            result.mode,
+            result.immutable,
+            &mut diff.output,
+        )?;
     }
     Ok(diff)
 }
@@ -248,6 +259,7 @@ pub fn compute_dir_file_diffs(result: &BuildResult) -> Result<Vec<FileDiffResult
             &result.target,
             &result.ignore_keys,
             result.mode,
+            result.immutable,
         );
     }
     Ok(Vec::new())
@@ -319,7 +331,7 @@ pub enum SyncState {
     },
     /// The Target matches the Source.
     InSync,
-    /// The Target differs from the Source (content, mode, or link target).
+    /// The Target differs from the Source (content, metadata, or link target).
     Changed,
     /// The Target exists with the expected node type, but its content was not
     /// compared (see [`assess_presence`]).

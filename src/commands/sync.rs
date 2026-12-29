@@ -1,7 +1,7 @@
 use crate::commands::helpers::{compute_content_diff_for_result, result_has_type_mismatch};
 use crate::compose::{
-    self, BuildResult, build_glob_set, collect_merged_files, discover_orders, mode_mismatches,
-    reconcile_file_mode, write_result,
+    self, BuildResult, build_glob_set, collect_merged_files, discover_orders,
+    reconcile_file_metadata, write_result,
 };
 use crate::context::Context;
 use crate::diff::{diff_configs_with_base, key_change_with_base_display, semantic_diff_keys};
@@ -350,21 +350,20 @@ pub fn cmd_sync(
             continue;
         }
 
-        // Repair readable declared modes before comparing content. Modes
+        // Repair declared file metadata before comparing content. Modes
         // that remove owner read access wait until all content operations
         // (including Target -> Source reads) have completed.
         let defer_mode = result.mode.is_some_and(|mode| mode & 0o400 == 0);
-        let mode_reconciled = match if defer_mode {
-            mode_mismatches(result).map(|mismatches| !mismatches.is_empty())
+        let metadata_reconciled = match if defer_mode {
+            deferred_modes.push((order_name.as_str(), result));
+            Ok(false)
         } else {
-            reconcile_file_mode(result, ctx.dry_run)
+            reconcile_file_metadata(result, ctx.dry_run)
         } {
             Ok(changed) => {
-                if changed && defer_mode {
-                    deferred_modes.push((order_name.as_str(), result));
-                } else if changed && !ctx.dry_run {
+                if changed && !ctx.dry_run {
                     log::success(&format!(
-                        "Applied declared file mode for {}:{}",
+                        "Applied declared file metadata for {}:{}",
                         order_name, result.name
                     ));
                     source_to_target += 1;
@@ -373,7 +372,7 @@ pub fn cmd_sync(
             }
             Err(error) => {
                 log::error(&format!(
-                    "Failed to reconcile file mode for {}:{}: {}",
+                    "Failed to reconcile file metadata for {}:{}: {}",
                     order_name, result.name, error
                 ));
                 build_errors += 1;
@@ -756,7 +755,7 @@ pub fn cmd_sync(
                     };
                     match write_result(&merged_result, false) {
                         Ok(()) => {
-                            if !mode_reconciled {
+                            if !metadata_reconciled {
                                 source_to_target += 1;
                             }
                             refresh_snapshot_for_result(
@@ -875,7 +874,7 @@ pub fn cmd_sync(
                                 "Applied Source -> Target for {}:{}",
                                 order_name, result.name
                             ));
-                            if !mode_reconciled {
+                            if !metadata_reconciled {
                                 source_to_target += 1;
                             }
                             refresh_snapshot_for_result(ctx, order_name, result, &mut build_errors);
@@ -1056,11 +1055,11 @@ fn finish_deferred_modes(
     errors: &mut usize,
 ) {
     for (order, result) in entries {
-        match reconcile_file_mode(result, dry_run) {
-            Ok(_) if !dry_run => {
+        match reconcile_file_metadata(result, dry_run) {
+            Ok(true) if !dry_run => {
                 *source_to_target += 1;
                 log::success(&format!(
-                    "Applied declared file mode for {}:{}",
+                    "Applied declared file metadata for {}:{}",
                     order, result.name
                 ));
             }
@@ -1068,7 +1067,7 @@ fn finish_deferred_modes(
             Err(error) => {
                 *errors += 1;
                 log::error(&format!(
-                    "Failed to reconcile file mode for {}:{}: {}",
+                    "Failed to reconcile file metadata for {}:{}: {}",
                     order, result.name, error
                 ));
             }
